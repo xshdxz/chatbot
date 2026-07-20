@@ -22,6 +22,8 @@ import sys
 import json
 from openai import OpenAI                                # OpenAI 官方 SDK
 from dotenv import load_dotenv                           # 从 .env 文件读取环境变量
+from fastapi import FastAPI
+from pydantic import BaseModel,Field
 
 
 # ===== 初始化 =====
@@ -33,6 +35,61 @@ client = OpenAI(
     api_key = os.getenv("DEEPSEEK_API_KEY"),                # 从 .env 读取密钥，绝不硬编码
     base_url = "https://api.deepseek.com"                   # ← 关键！指向 DeepSeek 而不是OpenAI
 )
+
+# ======= 实例化FastAPI ========
+app = FastAPI()
+
+# ===== 解决无状态问题：定义全局内存字典存储对话历史 =====
+# 键是 conversation_id，值是该对话的 messages 历史列表
+conversations:dict[str,list[dict]] = {}
+
+# ===========定义请求与响应的pydantic模型===============
+class ChatRequest(BaseModel):
+    message:str = Field(...,min_length=1,max_length=4096)           # 对应项目一的长度约束
+    conversation_id:str = Field(default="default_room")             # 用于区分不同的聊天链路
+
+# ========重构后的POST/chat接口==========
+@app.post("/chat")
+async def chat_endpoint(req:ChatRequest):
+    conv_id = req.conversation_id
+    # 如果当前对话 ID 是第一次聊天，初始化它的 System Prompt（沿用原项目二设定）
+    if conv_id not in conversations:
+        conversations[conv_id] = [
+            {
+                "role":"system",
+                "content":"你是一个友好的 Python 编程助手。用中文回答，简洁明了。"
+             }
+        ]
+    # 获取该会话的完整历史记录
+    messages = conversations[conv_id]
+    # 把本次用户发送的消息，追加到历史记录中
+    messages.append({
+        "role":"user",
+        "content":req.message
+    })
+    # 调用大模型（关闭 stream 模式，直接获取完整文本返回）
+    response = client.chat.completions.create(
+        model="deepseek-chat",
+        messages=messages,                      # 传入带记忆的完整历史
+        temperature=0.7,                        # 保持原项目二的创造力参数
+        stream=False,                           # 变更为常规响应模式
+    )
+    # 提取完整回复内容
+    reply = response.choices[0].message.content
+    # 把助手的回复追加到历史中，为下一轮对话埋下“记忆基础”
+    messages.append(
+        {
+            "role": "assistant",
+            "content": reply
+        }
+    )
+    # 返回规范的 JSON 响应
+    return {
+        "status":"success",
+        "conversation_id":conv_id,
+        "reply":reply,
+        "history_length":len(messages)              # 反馈当前记忆池的消息总数
+    }
 
 # 此时 client 的行为和连 OpenAI 完全一样，所有方法名都不变：
 #   client.chat.completions.create(...)
